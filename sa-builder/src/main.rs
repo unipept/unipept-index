@@ -43,6 +43,8 @@ fn main() {
     let proteins = timed("loading the proteins", || {
         InMemoryProteins::load_from_tsv(&database_file).unwrap_or_else(|err| eprint_and_exit(err.to_string().as_str()))
     });
+    // Fails here, before the suffix array is built, instead of when proteins.bin is written.
+    proteins.check_binary_limits().unwrap_or_else(|err| eprint_and_exit(&err));
     let bits_per_value = (proteins.text().len() as f64).log2().ceil() as usize;
 
     // Not the most efficient way to get the text, but still acceptable
