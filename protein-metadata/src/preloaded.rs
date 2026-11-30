@@ -47,6 +47,22 @@ impl<T> InMemoryProteins<T> {
     pub fn new(text: T, proteins: Vec<Protein>) -> Self {
         Self { text, proteins }
     }
+
+    /// Checks that the proteins fit the `proteins.bin` layout, which `write_binary` requires.
+    ///
+    /// Needs only the loaded table, so a caller can run it before work that takes long.
+    ///
+    /// # Errors
+    ///
+    /// The accessions or the annotations together exceed what the `u32` offsets address, or one
+    /// accession or annotation exceeds what the `u16` lengths hold.
+    pub fn check_binary_limits(&self) -> Result<(), String> {
+        let uid_bytes_total: u64 = self.proteins.iter().map(|p| p.uniprot_id.len() as u64).sum();
+        let fa_bytes_total: u64 = self.proteins.iter().map(|p| p.functional_annotations.len() as u64).sum();
+
+        check_blob_sizes(uid_bytes_total, fa_bytes_total)?;
+        check_entry_lengths(&self.proteins)
+    }
 }
 
 impl InMemoryProteins<InMemoryProteinText> {
@@ -282,10 +298,9 @@ impl<T: WriteBinary> WriteBinary for InMemoryProteins<T> {
         let fa_bytes_total: u64 = self.proteins.iter().map(|p| p.functional_annotations.len() as u64).sum();
 
         // Validate before writing anything, including the text section, so a rejected database
-        // leaves no partial file. Passing these two checks is what makes the `u32` accumulators
-        // and `u16` casts below provably safe.
-        check_blob_sizes(uid_bytes_total, fa_bytes_total)?;
-        check_entry_lengths(&self.proteins)?;
+        // leaves no partial file. Passing this check is what makes the `u32` accumulators and
+        // `u16` casts below provably safe.
+        self.check_binary_limits()?;
 
         WriteBinary::write_binary(self.text, writer)?;
         writer.write_all(&protein_count.to_le_bytes())?;
@@ -486,6 +501,21 @@ mod size_limit_tests {
     fn oversized_accession_is_rejected() {
         let err = check_entry_lengths(&[protein_with(&"A".repeat(u16::MAX as usize + 1), 0)]).unwrap_err();
         assert!(err.contains("accession"), "should name the field: {err}");
+    }
+
+    // ── check_binary_limits ───────────────────────────────────────────────────
+
+    #[test]
+    fn check_binary_limits_accepts_a_table_that_fits() {
+        let proteins = InMemoryProteins::new((), vec![protein_with("P12345", 40), protein_with("Q6GZX4", 120)]);
+        assert!(proteins.check_binary_limits().is_ok());
+    }
+
+    #[test]
+    fn check_binary_limits_rejects_what_write_binary_rejects() {
+        let proteins = InMemoryProteins::new((), vec![protein_with("P12345", u16::MAX as usize + 1)]);
+        let err = proteins.check_binary_limits().unwrap_err();
+        assert!(err.contains("P12345"), "should name the protein: {err}");
     }
 
     // ── end to end ────────────────────────────────────────────────────────────
