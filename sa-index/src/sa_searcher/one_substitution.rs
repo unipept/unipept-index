@@ -25,10 +25,10 @@
 //! # Parts that occur too often
 //!
 //! A short or common part can occur far too often to look at every place. Above a limit,
-//! [`SCAN_LIMIT`], the part is made longer: `left` by one residue, `right` by `k`. The longer part
-//! no longer finds the substitutions at the residues it took in. For those, each possible residue
-//! is filled in and the whole peptide is searched, about 19 searches per offset. Extending `right`
-//! ends at `peptide[s..m]`, and extending `left` ends when no offset remains.
+//! [`ONE_SUBSTITUTION_SCAN_LIMIT`], the part is made longer: `left` by one residue, `right` by `k`.
+//! The longer part no longer finds the substitutions at the residues it took in. For those, each
+//! possible residue is filled in and the whole peptide is searched, about 19 searches per offset.
+//! Extending `right` ends at `peptide[s..m]`, and extending `left` ends when no offset remains.
 //!
 //! The limit changes the time a search takes and never its answer.
 //!
@@ -44,23 +44,15 @@ use protein_metadata::ProteinsBackend;
 use protein_text::ProteinTextBackend;
 use rayon::prelude::*;
 
-use super::{BoundSearchResult, MLP_BATCH, Searcher, VALIDATE_BATCH, tryptic::TrypticQuery};
+use super::{
+    BoundSearchResult, MLP_BATCH, ONE_SUBSTITUTION_SCAN_LIMIT, ONE_SUBSTITUTION_TASK, Searcher, VALIDATE_BATCH,
+    normalize_li, tryptic::TrypticQuery
+};
 use crate::{array::SuffixArrayBackend, suffix_to_protein_index::SuffixToProteinMappingBackend};
 
 /// The residues that count as a substitution. Protein text also holds `B`, `O`, `U`, `X` and `Z`;
 /// an unknown or ambiguous residue is no evidence of a difference, so a match cannot use one.
 const STANDARD_RESIDUES: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
-
-/// The number of occurrences of a part above which it is extended instead of scanned.
-///
-/// Swept from 256 to 32768 on the full UniProt index (sample rate 2, 5-mer table, 16 threads), over
-/// unmatched peptides, a mix of all lengths, and peptides of at most 9 residues. 1024 was the
-/// fastest or within noise of it on all three; 256 was at most 7% slower and 32768 between 1.3 and
-/// 4 times as slow.
-const SCAN_LIMIT: usize = 1024;
-
-/// Peptides per rayon task. Their lookups are interleaved, as in the exact search.
-const PEPTIDES_PER_TASK: usize = 8;
 
 /// One place in the text that differs from the peptide in exactly one residue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -177,17 +169,11 @@ impl Lookup {
 /// If I and L are different residues, `original` itself is looked up when it is one of them: that
 /// finds the places that have the other.
 fn residues_to_fill_in(original: u8, equate_il: bool) -> impl Iterator<Item = u8> {
-    let original = as_sorted(original);
+    let original = normalize_li(original);
     STANDARD_RESIDUES
         .iter()
         .copied()
         .filter(move |&residue| residue != b'L' && (residue != original || (residue == b'I' && !equate_il)))
-}
-
-/// A residue as the suffix array is sorted: with L read as I.
-#[inline]
-fn as_sorted(residue: u8) -> u8 {
-    if residue == b'L' { b'I' } else { residue }
 }
 
 /// The first lookups for a peptide of `len` residues: a left and a right part per alignment.
@@ -225,17 +211,17 @@ fn only_difference<T: ProteinTextBackend>(
 
     for offset in (known.end..peptide.len()).chain((0..known.start).rev()).chain(recheck) {
         let (ours, theirs) = (peptide[offset], text.get(start + offset));
-        if ours == theirs || (equate_il && as_sorted(ours) == as_sorted(theirs)) {
+        if ours == theirs || (equate_il && normalize_li(ours) == normalize_li(theirs)) {
             continue;
         }
-        // The separator between proteins is no residue either, so a match never spans two.
-        if difference.is_some() || !STANDARD_RESIDUES.contains(&theirs) {
+        if difference.is_some() {
             return None;
         }
         difference = Some((offset, theirs));
     }
 
-    difference
+    // The separator between proteins is no residue either, so a match never spans two.
+    difference.filter(|(_, residue)| STANDARD_RESIDUES.contains(residue))
 }
 
 impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBackend> Searcher<SA, P, STPM> {
@@ -260,8 +246,10 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         tryptic: bool
     ) -> Vec<OneSubstitutionMatches> {
         peptides
-            .par_chunks(PEPTIDES_PER_TASK)
-            .flat_map(|chunk| self.search_one_substitution(chunk, max_matches, equate_il, tryptic, SCAN_LIMIT))
+            .par_chunks(ONE_SUBSTITUTION_TASK)
+            .flat_map(|chunk| {
+                self.search_one_substitution(chunk, max_matches, equate_il, tryptic, ONE_SUBSTITUTION_SCAN_LIMIT)
+            })
             .collect()
     }
 
@@ -286,48 +274,47 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
             })
             .collect();
 
-        // Lookups whose part occurs too often add longer ones, which the next round searches.
-        let mut next: Vec<Lookup> = Vec::new();
+        let mut batch: Vec<Lookup> = Vec::with_capacity(MLP_BATCH);
         let mut buffer: Vec<u8> = Vec::new();
-        let mut spans: Vec<Range<usize>> = Vec::new();
+        let mut spans: Vec<Range<usize>> = Vec::with_capacity(MLP_BATCH);
 
-        while !lookups.is_empty() {
-            for batch in lookups.chunks(MLP_BATCH) {
-                buffer.clear();
-                spans.clear();
-                for lookup in batch {
-                    let from = buffer.len();
-                    lookup.write_to(peptides[lookup.peptide], &mut buffer);
-                    spans.push(from..buffer.len());
+        loop {
+            batch.clear();
+            buffer.clear();
+            spans.clear();
+            while batch.len() < MLP_BATCH
+                && let Some(lookup) = lookups.pop()
+            {
+                // This peptide has all the matches it may return.
+                if results[lookup.peptide].cutoff_used {
+                    continue;
                 }
-                let strings: Vec<&[u8]> = spans.iter().map(|span| &buffer[span.clone()]).collect();
-                let bounds = self.search_bounds_batched(&strings);
+                let from = buffer.len();
+                lookup.write_to(peptides[lookup.peptide], &mut buffer);
+                spans.push(from..buffer.len());
+                batch.push(lookup);
+            }
+            if batch.is_empty() {
+                break;
+            }
 
-                for ((lookup, string), bound) in batch.iter().zip(&strings).zip(&bounds) {
-                    let peptide = peptides[lookup.peptide];
+            let strings: Vec<&[u8]> = spans.iter().map(|span| &buffer[span.clone()]).collect();
+            let bounds = self.search_bounds_batched(&strings);
+
+            for ((lookup, string), bound) in batch.iter().zip(&strings).zip(&bounds) {
+                let range = match bound {
+                    BoundSearchResult::SearchResult((from, to)) => *from..*to,
+                    // An empty part occurs everywhere, but the search calls that no match.
+                    BoundSearchResult::NoMatches if string.is_empty() => 0..self.sa.len(),
+                    BoundSearchResult::NoMatches => continue
+                };
+
+                let peptide = peptides[lookup.peptide];
+                if range.len() <= scan_limit || !lookup.extend_part(peptide, sample_rate, equate_il, &mut lookups) {
                     let result = &mut results[lookup.peptide];
-                    if result.cutoff_used {
-                        continue;
-                    }
-
-                    let range = match bound {
-                        BoundSearchResult::SearchResult((from, to)) => *from..*to,
-                        // An empty part occurs everywhere, but the search calls that no match.
-                        BoundSearchResult::NoMatches if string.is_empty() => 0..self.sa.len(),
-                        BoundSearchResult::NoMatches => continue
-                    };
-
-                    if (range.len() > scan_limit || string.is_empty())
-                        && lookup.extend_part(peptide, sample_rate, equate_il, &mut next)
-                    {
-                        continue;
-                    }
                     self.scan_occurrences(lookup, range, peptide, max_matches, equate_il, tryptic, result);
                 }
             }
-
-            lookups.clear();
-            std::mem::swap(&mut lookups, &mut next);
         }
 
         for result in &mut results {
@@ -381,12 +368,14 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
                 if position < anchor || position - anchor + peptide.len() > text.len() {
                     continue;
                 }
-                let start = position - anchor;
+                let (start, end) = (position - anchor, position - anchor + peptide.len());
 
                 let Some((offset, residue)) = only_difference(text, start, peptide, known.clone(), equate_il) else {
                     continue;
                 };
-                if !finds.contains(&offset) || !self.is_tryptic(text, start, peptide.len(), tryptic) {
+                // The residues at both ends come from the text: either can be the substituted one.
+                let query = TrypticQuery::new(tryptic, &[text.get(start), text.get(end - 1)]);
+                if !finds.contains(&offset) || !self.check_tryptic_boundaries(text, start, end, query) {
                     continue;
                 }
 
@@ -397,18 +386,6 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
                 result.matches.push(OneSubstitutionMatch { start: start as i64, offset, residue });
             }
         }
-    }
-
-    /// Whether trypsin would cut `len` residues at `start` out of the protein, or `true` if
-    /// `tryptic` is not set.
-    #[inline]
-    fn is_tryptic(&self, text: &P::Text, start: usize, len: usize, tryptic: bool) -> bool {
-        if !tryptic {
-            return true;
-        }
-        // The residues at both ends come from the text: either can be the substituted one.
-        let ends = [text.get(start), text.get(start + len - 1)];
-        self.check_tryptic_boundaries(text, start, start + len, TrypticQuery::new(true, &ends))
     }
 }
 
