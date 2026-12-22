@@ -162,6 +162,18 @@ fn normalise_peptide(peptide: &str) -> Option<String> {
     Some(out)
 }
 
+/// Normalises a list of peptides once and keeps only the searchable ones — anything shorter than the
+/// sample rate cannot be searched, and anything outside the index alphabet cannot match — each with
+/// its original index, so that a result can return the peptide verbatim.
+pub(crate) fn prepare_peptides(peptides: &[String], sample_rate: usize) -> Vec<(usize, String)> {
+    peptides
+        .iter()
+        .enumerate()
+        .filter_map(|(index, peptide)| Some((index, normalise_peptide(peptide)?)))
+        .filter(|(_, normalised)| normalised.len() >= sample_rate)
+        .collect()
+}
+
 /// Searches one `peptide` in the index and retrieves the matching proteins.
 ///
 /// Single-threaded: this is the scalar path, and it is what [`search_peptide`] is built on.
@@ -336,18 +348,7 @@ where
     T: Send,
     F: Fn(&'a str, &[i64], bool) -> T + Sync + Send
 {
-    let sample_rate = searcher.sa.sample_rate() as usize;
-
-    // Normalise once and keep only searchable peptides — anything shorter than the sample rate
-    // cannot be searched, and anything outside the index alphabet cannot match — remembering each
-    // peptide's original index so the returned `sequence` stays verbatim.
-    let prepared: Vec<(usize, String)> = peptides
-        .iter()
-        .enumerate()
-        .filter_map(|(index, peptide)| Some((index, normalise_peptide(peptide)?)))
-        .filter(|(_, normalised)| normalised.len() >= sample_rate)
-        .collect();
-
+    let prepared = prepare_peptides(peptides, searcher.sa.sample_rate() as usize);
     let byte_peptides: Vec<&[u8]> = prepared.iter().map(|(_, peptide)| peptide.as_bytes()).collect();
 
     // One batched (MLP) search over the whole list — the same code path the benchmark measures

@@ -165,6 +165,7 @@
 
 pub mod array;
 pub mod kmer_table;
+pub mod one_substitution;
 pub mod peptide_search;
 pub mod sa_searcher;
 pub mod suffix_to_protein_index;

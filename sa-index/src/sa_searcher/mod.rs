@@ -9,20 +9,23 @@
 //! * `scalar` / `batched` — one peptide at a time versus B interleaved for memory-level
 //!   parallelism. `batched` also owns `search_all_matching_suffixes_batched`, the entry point every
 //!   multi-peptide caller goes through.
+//! * `one_substitution` — places that differ from a peptide in exactly one residue.
 //! * `retrieval` — turning matched suffix positions into proteins.
 //! * `tryptic` — the trypsin-cut filter the candidate scan applies.
 //! * `tuning` — the constants the hot paths are fixed at, and what measured them;
 //!   `results` — what a search returns.
 
 mod batched;
+mod one_substitution;
 mod results;
 mod retrieval;
 mod scalar;
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;
 mod tryptic;
 mod tuning;
 
+pub use one_substitution::{OneSubstitutionMatch, OneSubstitutionMatches};
 use protein_metadata::ProteinsBackend;
 use protein_text::{ProteinTextBackend, ProteinTextSlice};
 pub use results::{BoundSearchResult, SearchAllSuffixesResult};
