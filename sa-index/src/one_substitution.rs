@@ -31,7 +31,7 @@ use crate::{
 pub struct OneSubstitutionResult<'a> {
     /// The peptide as the caller wrote it, before normalisation.
     pub sequence: &'a str,
-    /// The proteins, one entry per place where the peptide matches. Never empty.
+    /// The proteins, one entry per place where the peptide matches. Empty only if the cutoff is 0.
     pub proteins: Vec<OneSubstitutionProtein<'a>>,
     /// Whether the match cutoff was hit, meaning `proteins` is a truncated sample rather than the
     /// complete set.
@@ -85,7 +85,7 @@ where
     prepared
         .par_iter()
         .zip(found)
-        .filter(|(_, found)| !found.matches.is_empty())
+        .filter(|(_, found)| found.cutoff_used || !found.matches.is_empty())
         .map(|((index, _), found)| {
             let starts: Vec<i64> = found.matches.iter().map(|matched| matched.start).collect();
             let proteins = searcher.retrieve_proteins(&starts);
@@ -175,6 +175,17 @@ mod tests {
 
         let exact = search_all_peptides(&searcher, &peptides, 10, true, false);
         assert_eq!(exact.iter().map(|r| r.sequence).collect::<Vec<_>>(), ["CLACVAA"]);
+    }
+
+    #[test]
+    fn a_cutoff_of_zero_still_tells_which_peptides_match() {
+        let searcher = searcher();
+        let peptides = strings(&["CLACVWA", "WWWWW"]);
+        let results = search_all_peptides_one_substitution(&searcher, &peptides, 0, true, false);
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].sequence, "CLACVWA");
+        assert!(results[0].cutoff_used && results[0].proteins.is_empty());
     }
 
     #[test]

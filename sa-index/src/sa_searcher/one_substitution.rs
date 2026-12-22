@@ -302,6 +302,11 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
             let bounds = self.search_bounds_batched(&strings);
 
             for ((lookup, string), bound) in batch.iter().zip(&strings).zip(&bounds) {
+                // An earlier lookup of this batch can have reached the cutoff.
+                if results[lookup.peptide].cutoff_used {
+                    continue;
+                }
+
                 let range = match bound {
                     BoundSearchResult::SearchResult((from, to)) => *from..*to,
                     // An empty part occurs everywhere, but the search calls that no match.
