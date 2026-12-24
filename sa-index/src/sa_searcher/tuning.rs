@@ -119,6 +119,8 @@ pub(crate) const MAX_RESULT_PREALLOC: usize = 4096;
 /// unmatched peptides, a mix of all lengths, and peptides of at most 9 residues. 1024 was the
 /// fastest or within noise of it on all three; 256 was at most 7% slower and 32768 between 1.3 and
 /// 4 times as slow.
+///
+/// It also decides which matches are returned when there are more than the cutoff.
 pub(crate) const ONE_SUBSTITUTION_SCAN_LIMIT: usize = 1024;
 
 /// Peptides per rayon task in the one-substitution search. Each starts with two lookups per

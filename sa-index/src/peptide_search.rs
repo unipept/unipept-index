@@ -162,18 +162,6 @@ fn normalise_peptide(peptide: &str) -> Option<String> {
     Some(out)
 }
 
-/// Normalises a list of peptides once and keeps only the searchable ones — anything shorter than the
-/// sample rate cannot be searched, and anything outside the index alphabet cannot match — each with
-/// its original index, so that a result can return the peptide verbatim.
-pub(crate) fn prepare_peptides(peptides: &[String], sample_rate: usize) -> Vec<(usize, String)> {
-    peptides
-        .iter()
-        .enumerate()
-        .filter_map(|(index, peptide)| Some((index, normalise_peptide(peptide)?)))
-        .filter(|(_, normalised)| normalised.len() >= sample_rate)
-        .collect()
-}
-
 /// Searches one `peptide` in the index and retrieves the matching proteins.
 ///
 /// Single-threaded: this is the scalar path, and it is what [`search_peptide`] is built on.
@@ -291,16 +279,69 @@ pub fn search_all_peptides<'a, SA: SuffixArrayBackend, P: ProteinsBackend, STPM:
     equate_il: bool,
     tryptic: bool
 ) -> Vec<SearchResult<'a>> {
-    search_all_peptides_with(searcher, peptides, cutoff, equate_il, tryptic, |result| result)
+    let search = Searcher::search_all_matching_suffixes_batched;
+    search_all_peptides_with(searcher, search, peptides, cutoff, equate_il, tryptic, |result| result)
 }
 
-/// The shared pipeline behind [`search_all_peptides`] and [`search_all_peptides_json`]: search,
-/// retrieve, and hand each peptide's [`SearchResult`] to `f` on the rayon worker that built it.
+/// Searches the list of `peptides` for proteins that contain them with exactly one residue
+/// substituted, and answers like [`search_all_peptides`].
+///
+/// For peptides that occur in no protein as they are. Such a peptide often comes from an organism
+/// whose relatives are in the database, and their version of the protein then differs from it in a
+/// residue or two. This finds the ones that differ in exactly one; `sa_searcher::one_substitution`
+/// describes how.
+///
+/// Nothing is inserted or removed. A place that matches exactly is not reported, but its protein is if
+/// it has another place that differs. Only the twenty standard residues count as a substitution: a
+/// protein with an `X` there is no match. An `X` in the peptide is a residue like any other, so it can
+/// be the one that a protein has replaced.
+///
+/// # What the caller decides
+///
+/// * **Which peptides to search.** Peptides are searched as given, also if they have exact matches.
+///   Those are not among the results, so to get them only for unmatched peptides, run
+///   [`search_all_peptides`] first.
+/// * **The shortest peptide.** A short peptide is one substitution away from many unrelated
+///   proteins, so its matches mean little. It is also the expensive kind, because there are very many
+///   places to compare it with. The cutoff ends that early, but not when few of those places match:
+///   with `tryptic`, or for a peptide with a rare residue such as `O`. No minimum is applied here.
+///
+/// # Arguments
+/// * `searcher` - The Searcher which contains the protein database
+/// * `peptides` - List of peptides to search
+/// * `cutoff` - The most matches to return per peptide
+/// * `equate_il` - Whether I and L are the same residue. If so, swapping them is no substitution
+/// * `tryptic` - Whether to return only tryptic matches, judged on the protein
+pub fn search_all_peptides_one_substitution<
+    'a,
+    SA: SuffixArrayBackend,
+    P: ProteinsBackend,
+    STPM: SuffixToProteinMappingBackend
+>(
+    searcher: &'a Searcher<SA, P, STPM>,
+    peptides: &'a [String],
+    cutoff: usize,
+    equate_il: bool,
+    tryptic: bool
+) -> Vec<SearchResult<'a>> {
+    let search = Searcher::search_all_one_substitution;
+    search_all_peptides_with(searcher, search, peptides, cutoff, equate_il, tryptic, |result| result)
+}
+
+/// A search for a list of peptides, one result per peptide: `(searcher, peptides, max_matches,
+/// equate_il, tryptic)`.
+type SuffixSearch<SA, P, STPM> =
+    fn(&Searcher<SA, P, STPM>, &[&[u8]], usize, bool, bool) -> Vec<SearchAllSuffixesResult>;
+
+/// The shared pipeline behind [`search_all_peptides`], [`search_all_peptides_one_substitution`] and
+/// [`search_all_peptides_json`]: search, retrieve, and hand each peptide's [`SearchResult`] to `f` on
+/// the rayon worker that built it.
 ///
 /// Existing so the two entry points cannot drift — whatever the server does to a result, the
 /// benchmark harness can do to the same one.
 fn search_all_peptides_with<'a, SA, P, STPM, T, F>(
     searcher: &'a Searcher<SA, P, STPM>,
+    search: SuffixSearch<SA, P, STPM>,
     peptides: &'a [String],
     cutoff: usize,
     equate_il: bool,
@@ -314,15 +355,23 @@ where
     T: Send,
     F: Fn(SearchResult<'a>) -> T + Sync + Send
 {
-    search_all_suffixes_with(searcher, peptides, cutoff, equate_il, tryptic, |sequence, suffixes, cutoff_used| {
-        let proteins = searcher.retrieve_proteins(suffixes);
+    search_all_suffixes_with(
+        searcher,
+        search,
+        peptides,
+        cutoff,
+        equate_il,
+        tryptic,
+        |sequence, suffixes, cutoff_used| {
+            let proteins = searcher.retrieve_proteins(suffixes);
 
-        f(SearchResult {
-            sequence,
-            proteins: proteins.into_iter().map(|protein| protein.into()).collect(),
-            cutoff_used
-        })
-    })
+            f(SearchResult {
+                sequence,
+                proteins: proteins.into_iter().map(|protein| protein.into()).collect(),
+                cutoff_used
+            })
+        }
+    )
 }
 
 /// The batched search itself, with retrieval left to the caller: normalise the list, run one
@@ -335,6 +384,7 @@ where
 /// or decides which peptides are searchable.
 fn search_all_suffixes_with<'a, SA, P, STPM, T, F>(
     searcher: &Searcher<SA, P, STPM>,
+    search: SuffixSearch<SA, P, STPM>,
     peptides: &'a [String],
     cutoff: usize,
     equate_il: bool,
@@ -348,12 +398,23 @@ where
     T: Send,
     F: Fn(&'a str, &[i64], bool) -> T + Sync + Send
 {
-    let prepared = prepare_peptides(peptides, searcher.sa.sample_rate() as usize);
+    let sample_rate = searcher.sa.sample_rate() as usize;
+
+    // Normalise once and keep only searchable peptides — anything shorter than the sample rate
+    // cannot be searched, and anything outside the index alphabet cannot match — remembering each
+    // peptide's original index so the returned `sequence` stays verbatim.
+    let prepared: Vec<(usize, String)> = peptides
+        .iter()
+        .enumerate()
+        .filter_map(|(index, peptide)| Some((index, normalise_peptide(peptide)?)))
+        .filter(|(_, normalised)| normalised.len() >= sample_rate)
+        .collect();
+
     let byte_peptides: Vec<&[u8]> = prepared.iter().map(|(_, peptide)| peptide.as_bytes()).collect();
 
     // One batched (MLP) search over the whole list — the same code path the benchmark measures
     // and the only place the batch size is chosen.
-    let suffix_results = searcher.search_all_matching_suffixes_batched(&byte_peptides, cutoff, equate_il, tryptic);
+    let suffix_results = search(searcher, &byte_peptides, cutoff, equate_il, tryptic);
 
     // Hand each peptide's suffixes to `f`, dropping the ones that matched nothing (preserves the
     // previous filter_map semantics and result ordering).
@@ -416,9 +477,20 @@ pub fn search_all_peptides_taxa<'a, SA: SuffixArrayBackend, P: ProteinsBackend, 
     equate_il: bool,
     tryptic: bool
 ) -> Vec<TaxaSearchResult<'a>> {
-    search_all_suffixes_with(searcher, peptides, cutoff, equate_il, tryptic, |sequence, suffixes, cutoff_used| {
-        TaxaSearchResult { sequence, taxa: sorted_taxa(searcher, suffixes), cutoff_used }
-    })
+    let search = Searcher::search_all_matching_suffixes_batched;
+    search_all_suffixes_with(
+        searcher,
+        search,
+        peptides,
+        cutoff,
+        equate_il,
+        tryptic,
+        |sequence, suffixes, cutoff_used| TaxaSearchResult {
+            sequence,
+            taxa: sorted_taxa(searcher, suffixes),
+            cutoff_used
+        }
+    )
 }
 
 /// Retrieves the taxa for `suffixes` and reduces them to the ascending distinct set.
@@ -453,8 +525,9 @@ pub fn search_all_peptides_json<SA: SuffixArrayBackend, P: ProteinsBackend, STPM
     equate_il: bool,
     tryptic: bool
 ) -> Vec<Vec<u8>> {
+    let search = Searcher::search_all_matching_suffixes_batched;
     let mut chunks =
-        search_all_peptides_with(searcher, peptides, cutoff, equate_il, tryptic, |result| json_chunk(&result));
+        search_all_peptides_with(searcher, search, peptides, cutoff, equate_il, tryptic, |result| json_chunk(&result));
     frame_chunks(&mut chunks);
     chunks
 }
@@ -560,7 +633,7 @@ mod tests {
             },
         ]);
         let sa = InMemorySA::Original(OriginalSA(
-            vec![19, 10, 2, 13, 9, 8, 11, 5, 0, 3, 12, 15, 6, 1, 4, 17, 14, 16, 7, 18],
+            vec![19, 10, 2, 13, 9, 8, 11, 5, 0, 12, 3, 15, 6, 1, 4, 17, 14, 16, 7, 18],
             1
         ));
         let stp = BitVecSuffixToProtein::new(proteins.text());
@@ -570,6 +643,40 @@ mod tests {
     /// Mixed case (normalisation), whitespace + empty (trim/length filter), a no-match ("ZZZ").
     fn test_peptides() -> Vec<String> {
         ["A", "ai", "CLA", "kcrly", "VAA", "ZZZ", "", "  ", "AC"].iter().map(|s| s.to_string()).collect()
+    }
+
+    /// In turn: a match, an exact match only, nothing, too short, not a peptide, empty, and a match in
+    /// lower case with a line ending.
+    #[test]
+    fn test_one_substitution_leaves_out_what_does_not_match() {
+        let searcher = test_searcher(true);
+        let peptides: Vec<String> =
+            ["KCRLW", "CLACVAA", "WWWWW", "K-RLY", "", "clacvat\n"].iter().map(|s| s.to_string()).collect();
+        let results = search_all_peptides_one_substitution(&searcher, &peptides, 10, true, false);
+        assert_eq!(
+            serde_json::to_value(&results).unwrap(),
+            serde_json::json!([
+                {
+                    "sequence": "KCRLW",
+                    "proteins": [{
+                        "taxon": 40, "uniprot_accession": "P3", "functional_annotations": "IPR:IPR008816;IPR:IPR032635"
+                    }],
+                    "cutoff_used": false
+                },
+                {
+                    "sequence": "clacvat\n",
+                    "proteins": [{ "taxon": 20, "uniprot_accession": "P1", "functional_annotations": "GO:0046782" }],
+                    "cutoff_used": false
+                }
+            ])
+        );
+        let exact = search_all_peptides(&searcher, &peptides, 10, true, false);
+        assert_eq!(exact.iter().map(|result| result.sequence).collect::<Vec<_>>(), ["CLACVAA"]);
+
+        // A cutoff of 0 still tells which peptides match.
+        let results = search_all_peptides_one_substitution(&searcher, &peptides, 0, true, false);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| result.cutoff_used && result.proteins.is_empty()));
     }
 
     /// Every byte the index cannot hold is rejected before it reaches the searcher — including the

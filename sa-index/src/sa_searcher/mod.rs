@@ -21,11 +21,10 @@ mod results;
 mod retrieval;
 mod scalar;
 #[cfg(test)]
-pub(crate) mod test_utils;
+mod test_utils;
 mod tryptic;
 mod tuning;
 
-pub use one_substitution::{OneSubstitutionMatch, OneSubstitutionMatches};
 use protein_metadata::ProteinsBackend;
 use protein_text::{ProteinTextBackend, ProteinTextSlice};
 pub use results::{BoundSearchResult, SearchAllSuffixesResult};

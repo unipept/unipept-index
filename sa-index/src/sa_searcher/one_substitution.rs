@@ -46,34 +46,14 @@ use protein_text::ProteinTextBackend;
 use rayon::prelude::*;
 
 use super::{
-    BoundSearchResult, MLP_BATCH, ONE_SUBSTITUTION_SCAN_LIMIT, ONE_SUBSTITUTION_TASK, Searcher, VALIDATE_BATCH,
-    normalize_li, tryptic::TrypticQuery
+    BoundSearchResult, MLP_BATCH, ONE_SUBSTITUTION_SCAN_LIMIT, ONE_SUBSTITUTION_TASK, SearchAllSuffixesResult,
+    Searcher, VALIDATE_BATCH, normalize_li, tryptic::TrypticQuery
 };
 use crate::{array::SuffixArrayBackend, suffix_to_protein_index::SuffixToProteinMappingBackend};
 
-/// The residues that count as a substitution. Protein text also holds `B`, `O`, `U`, `X` and `Z`;
-/// an unknown or ambiguous residue is no evidence of a difference, so a match cannot use one.
+/// The residues that count as a substitution. Protein text also holds `B`, `X` and `Z`, which are
+/// ambiguous and so no evidence of a difference, and the rare `O` and `U`, which are not looked for.
 const STANDARD_RESIDUES: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
-
-/// One place in the text that differs from the peptide in exactly one residue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OneSubstitutionMatch {
-    /// Text position at which the match starts.
-    pub start: i64,
-    /// Offset in the peptide of the substituted residue.
-    pub offset: usize,
-    /// The residue the protein has there.
-    pub residue: u8
-}
-
-/// The matches of one peptide, ordered by text position.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OneSubstitutionMatches {
-    /// The matches, each text position at most once.
-    pub matches: Vec<OneSubstitutionMatch>,
-    /// Whether there were more matches than the cutoff, so that `matches` is a sample.
-    pub cutoff_used: bool
-}
 
 /// The part of a peptide that a [`Lookup`] searches for.
 #[derive(Clone, Copy)]
@@ -176,20 +156,19 @@ fn first_lookups(peptide: usize, len: usize, sample_rate: usize) -> impl Iterato
     })
 }
 
-/// Compares `peptide` with the text at `start` and returns the offset and residue of the only
-/// difference, or `None` if there is no difference, more than one, or one that is no substitution
-/// at an offset in `finds`.
+/// Whether `peptide` differs from the text at `start` in one substitution at an offset in `finds`,
+/// and nowhere else.
 ///
 /// The lookup has shown that the other offsets from `anchor` on are equal, up to I and L.
 #[inline]
-fn only_difference<T: ProteinTextBackend>(
+fn is_one_substitution<T: ProteinTextBackend>(
     text: &T,
     start: usize,
     peptide: &[u8],
     anchor: usize,
     finds: Range<usize>,
     equate_il: bool
-) -> Option<(usize, u8)> {
+) -> bool {
     let equal = |offset: usize| {
         let (ours, theirs) = (peptide[offset], text.get(start + offset));
         ours == theirs || (equate_il && normalize_li(ours) == normalize_li(theirs))
@@ -197,22 +176,19 @@ fn only_difference<T: ProteinTextBackend>(
 
     // An unrelated protein has a second difference within a few residues.
     let mut differences = finds.clone().filter(|&offset| !equal(offset));
-    let offset = differences.next()?;
+    let Some(offset) = differences.next() else { return false };
     let unchecked = if equate_il { anchor } else { peptide.len() };
-    if differences.next().is_some() || !(0..unchecked).all(|offset| finds.contains(&offset) || equal(offset)) {
-        return None;
-    }
-
     // The separator between proteins is no residue either, so a match never spans two.
-    let residue = text.get(start + offset);
-    STANDARD_RESIDUES.contains(&residue).then_some((offset, residue))
+    differences.next().is_none()
+        && (0..unchecked).all(|offset| finds.contains(&offset) || equal(offset))
+        && STANDARD_RESIDUES.contains(&text.get(start + offset))
 }
 
 impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBackend> Searcher<SA, P, STPM> {
     /// Finds, for every peptide, the places in the text that differ from it in exactly one residue.
     ///
-    /// Exact matches are not reported. The result has one entry per peptide, in order. The module
-    /// docs describe the method.
+    /// Exact matches are not reported. The result has one entry per peptide, in order, like that of
+    /// [`Self::search_all_matching_suffixes_batched`]. The module docs describe the method.
     ///
     /// # Arguments
     /// * `peptides` - The peptides, in upper case. Each must be at least as long as the sample rate
@@ -228,7 +204,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         max_matches: usize,
         equate_il: bool,
         tryptic: bool
-    ) -> Vec<OneSubstitutionMatches> {
+    ) -> Vec<SearchAllSuffixesResult> {
         peptides
             .par_chunks(ONE_SUBSTITUTION_TASK)
             .flat_map(|chunk| {
@@ -245,9 +221,10 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         equate_il: bool,
         tryptic: bool,
         scan_limit: usize
-    ) -> Vec<OneSubstitutionMatches> {
+    ) -> Vec<SearchAllSuffixesResult> {
         let sample_rate = self.sa.sample_rate() as usize;
-        let mut results = vec![OneSubstitutionMatches::default(); peptides.len()];
+        // The start of every match. One more than `max_matches` shows that there are too many.
+        let mut matches: Vec<Vec<i64>> = vec![vec![]; peptides.len()];
 
         // First in, first out: the lookups of a peptide are then done in the same order whatever the other
         // peptides are, so that they do not decide which of its matches come before the cutoff.
@@ -263,7 +240,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         loop {
             // A peptide that has all the matches it may return needs no more lookups.
             let batch: Vec<Lookup> = iter::from_fn(|| lookups.pop_front())
-                .filter(|lookup| !results[lookup.peptide].cutoff_used)
+                .filter(|lookup| matches[lookup.peptide].len() <= max_matches)
                 .take(MLP_BATCH)
                 .collect();
             if batch.is_empty() {
@@ -275,9 +252,9 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
             let bounds = self.search_bounds_batched(&strings);
 
             for ((lookup, string), bound) in batch.iter().zip(strings).zip(bounds) {
-                let (peptide, result) = (peptides[lookup.peptide], &mut results[lookup.peptide]);
+                let (peptide, matches) = (peptides[lookup.peptide], &mut matches[lookup.peptide]);
                 // An earlier lookup of this batch can have reached the cutoff.
-                if result.cutoff_used {
+                if matches.len() > max_matches {
                     continue;
                 }
 
@@ -288,15 +265,19 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
                     BoundSearchResult::NoMatches => continue
                 };
                 if range.len() <= scan_limit || !lookup.extend_part(peptide, sample_rate, equate_il, &mut lookups) {
-                    self.scan_occurrences(lookup, range, peptide, max_matches, equate_il, tryptic, result);
+                    self.scan_occurrences(lookup, range, peptide, max_matches, equate_il, tryptic, matches);
                 }
             }
         }
 
-        for result in &mut results {
-            result.matches.sort_unstable();
-        }
-        results
+        matches
+            .into_iter()
+            .map(|matches| match matches.len() {
+                0 => SearchAllSuffixesResult::NoMatches,
+                found if found > max_matches => SearchAllSuffixesResult::truncated(matches, max_matches),
+                _ => SearchAllSuffixesResult::SearchResult(matches)
+            })
+            .collect()
     }
 
     /// Compares the peptide with the text at every occurrence of a part, and collects the matches
@@ -313,7 +294,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         max_matches: usize,
         equate_il: bool,
         tryptic: bool,
-        result: &mut OneSubstitutionMatches
+        matches: &mut Vec<i64>
     ) {
         let text = self.proteins.text();
         let anchor = lookup.anchor;
@@ -340,21 +321,19 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
                 }
                 let (start, end) = (position - anchor, position - anchor + peptide.len());
 
-                let Some((offset, residue)) = only_difference(text, start, peptide, anchor, finds.clone(), equate_il)
-                else {
+                if !is_one_substitution(text, start, peptide, anchor, finds.clone(), equate_il) {
                     continue;
-                };
+                }
                 // The residues at both ends come from the text: either can be the substituted one.
                 let query = TrypticQuery::new(tryptic, &[text.get(start), text.get(end - 1)]);
                 if !self.check_tryptic_boundaries(text, start, end, query) {
                     continue;
                 }
 
-                if result.matches.len() == max_matches {
-                    result.cutoff_used = true;
+                matches.push(start as i64);
+                if matches.len() > max_matches {
                     return;
                 }
-                result.matches.push(OneSubstitutionMatch { start: start as i64, offset, residue });
             }
         }
     }
@@ -370,7 +349,7 @@ mod tests {
         "MKAILRPEPTIDEKAAAAAAAK-MKALIRPEPTLDEKAAAXAAAK-RPEPTIDER-PEPTVDEKUILBK-KKKKRRRR-ACDIKACDLKACEIK$";
 
     /// The definition: every window of the text, compared residue by residue.
-    fn brute_force(text: &str, peptide: &[u8], equate_il: bool, tryptic: bool) -> Vec<OneSubstitutionMatch> {
+    fn brute_force(text: &str, peptide: &[u8], equate_il: bool, tryptic: bool) -> SearchAllSuffixesResult {
         let text = text.as_bytes();
         let mut found = Vec::new();
         for start in 0..(text.len() + 1).saturating_sub(peptide.len()) {
@@ -383,8 +362,7 @@ mod tests {
                 })
                 .collect();
             let &[offset] = differences.as_slice() else { continue };
-            let residue = text[start + offset];
-            if !STANDARD_RESIDUES.contains(&residue) {
+            if !STANDARD_RESIDUES.contains(&text[start + offset]) {
                 continue;
             }
 
@@ -392,10 +370,20 @@ mod tests {
             let starts_ok = start == 0 || text[start - 1] == b'-' || cut(start);
             let ends_ok = matches!(text[end], b'-' | b'$') || cut(end);
             if !tryptic || (starts_ok && ends_ok) {
-                found.push(OneSubstitutionMatch { start: start as i64, offset, residue });
+                found.push(start as i64);
             }
         }
-        found
+        if found.is_empty() { SearchAllSuffixesResult::NoMatches } else { SearchAllSuffixesResult::SearchResult(found) }
+    }
+
+    /// How many matches there are.
+    fn count(result: &SearchAllSuffixesResult) -> usize {
+        match result {
+            SearchAllSuffixesResult::NoMatches => 0,
+            SearchAllSuffixesResult::MaxMatches(matches) | SearchAllSuffixesResult::SearchResult(matches) => {
+                matches.len()
+            }
+        }
     }
 
     /// Every window of the text that lies in one protein, and each with one or two residues changed.
@@ -439,15 +427,14 @@ mod tests {
                     for (equate_il, tryptic) in [(false, false), (false, true), (true, false), (true, true)] {
                         let expected: Vec<_> =
                             queries.iter().map(|query| brute_force(text, query, equate_il, tryptic)).collect();
-                        matches_seen += expected.iter().map(Vec::len).sum::<usize>();
+                        matches_seen += expected.iter().map(count).sum::<usize>();
 
                         for scan_limit in [0, 2, usize::MAX] {
                             let found =
                                 searcher.search_one_substitution(&queries, usize::MAX, equate_il, tryptic, scan_limit);
                             for ((query, found), expected) in queries.iter().zip(&found).zip(&expected) {
-                                assert!(!found.cutoff_used);
                                 assert_eq!(
-                                    &found.matches,
+                                    found,
                                     expected,
                                     "peptide={} sparseness={sparseness} table={with_table} equate_il={equate_il} \
                                      tryptic={tryptic} scan_limit={scan_limit}",
@@ -484,17 +471,15 @@ mod tests {
     fn the_cutoff_marks_a_truncated_result_only() {
         // `AAA` differs in one residue from the windows at 4, 5 and 6.
         let searcher = searcher_over_text("CCCCAACAACCCC$", 1);
-        let all = searcher.search_all_one_substitution(&[b"AAA"], usize::MAX, false, false).remove(0);
-        let count = all.matches.len();
-        assert!(count >= 2 && !all.cutoff_used);
+        let search = |cutoff| searcher.search_all_one_substitution(&[b"AAA"], cutoff, false, false).remove(0);
+        let all = search(usize::MAX);
+        assert!(count(&all) >= 2 && matches!(all, SearchAllSuffixesResult::SearchResult(_)));
+        assert_eq!(search(count(&all)), all);
 
-        let exact = searcher.search_all_one_substitution(&[b"AAA"], count, false, false).remove(0);
-        assert_eq!(exact, all);
-
-        let short = searcher.search_all_one_substitution(&[b"AAA"], count - 1, false, false).remove(0);
-        assert!(short.cutoff_used);
-        assert_eq!(short.matches.len(), count - 1);
-        assert!(short.matches.iter().all(|found| all.matches.contains(found)));
+        for cutoff in 0..count(&all) {
+            let short = search(cutoff);
+            assert!(count(&short) == cutoff && matches!(short, SearchAllSuffixesResult::MaxMatches(_)));
+        }
     }
 
     /// Which matches are returned at the cutoff depends on the peptide alone, as in the exact search.
@@ -505,7 +490,7 @@ mod tests {
         let queries: Vec<&[u8]> = peptides.iter().map(Vec::as_slice).collect();
 
         let together = searcher.search_one_substitution(&queries, 2, false, false, 0);
-        assert!(together.iter().filter(|found| found.cutoff_used).count() > 100);
+        assert!(together.iter().filter(|found| matches!(found, SearchAllSuffixesResult::MaxMatches(_))).count() > 100);
         for (query, found) in queries.iter().zip(&together) {
             let alone = searcher.search_one_substitution(&[query], 2, false, false, 0).remove(0);
             assert_eq!(found, &alone, "peptide={}", String::from_utf8_lossy(query));
@@ -519,8 +504,8 @@ mod tests {
         let searcher = searcher_over_text(&text, 3);
         for scan_limit in [0, usize::MAX] {
             let found = searcher.search_one_substitution(&[b"ACDEYGHK"], usize::MAX, true, true, scan_limit).remove(0);
-            assert_eq!(found.matches, brute_force(&text, b"ACDEYGHK", true, true));
-            assert_eq!(found.matches.len(), 3 * VALIDATE_BATCH);
+            assert_eq!(count(&found), 3 * VALIDATE_BATCH);
+            assert_eq!(found, brute_force(&text, b"ACDEYGHK", true, true));
         }
     }
 }
