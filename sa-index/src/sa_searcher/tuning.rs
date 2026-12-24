@@ -26,8 +26,7 @@
 //! that a constant could not.
 //!
 //! Two knobs before all of them (`retrieval_batch`, `scalar_kmer_prefetch`) were removed the same
-//! way. The values below are exactly the defaults those sweeps ran against, so fixing them changed
-//! no measurement.
+//! way.
 //!
 //! # What this evidence does not license
 //!

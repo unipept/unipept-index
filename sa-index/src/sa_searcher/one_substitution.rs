@@ -10,8 +10,8 @@
 //! where the cut can be. A match can start at any text position, so the peptide is searched once
 //! per *alignment* `s` in `0..k`: the matches in which peptide offset `s` falls on a sampled
 //! position. Offsets `s + k`, `s + 2k`, … are then sampled as well, and the cut `c` is one of them,
-//! so that both parts start on a sampled position. If `peptide[s..m]` has at most `k` residues, there
-//! is no such offset: the cut is then `s` itself, and `left` is empty.
+//! so that both parts start on a sampled position. If `peptide[s..m]`, to the end of the peptide, has
+//! at most `k` residues, there is no such offset: the cut is then `s` itself, and `left` is empty.
 //!
 //! ```text
 //! offset    0 s              c                m
@@ -27,8 +27,8 @@
 //!
 //! A short or common part can occur far too often to look at every place. Above a limit,
 //! [`ONE_SUBSTITUTION_SCAN_LIMIT`], the part is made longer: `left` by one residue, `right` by `k`.
-//! The longer part no longer finds the substitutions at the residues it took in. For those, each
-//! possible residue is filled in and `peptide[s..m]` is searched, about 19 searches per offset.
+//! The longer part does not find the substitutions at the residues it took in. For those, each
+//! possible residue is filled in and `peptide[s..m]` is searched, 18 or 19 searches per offset.
 //! Extending `right` ends at `peptide[s..m]`, and extending `left` ends when no offset remains.
 //!
 //! The limit changes the time a search takes and never its answer, apart from which matches are
@@ -179,7 +179,7 @@ fn is_one_substitution<T: ProteinTextBackend>(
     let mut differences = finds.clone().filter(|&offset| !equal(offset));
     let Some(offset) = differences.next() else { return false };
     let unchecked = if equate_il { anchor } else { peptide.len() };
-    // The separator between proteins is no residue either, so a match never spans two.
+    // The separator between proteins is no standard residue, so a match never spans two.
     differences.next().is_none()
         && (0..unchecked).all(|offset| finds.contains(&offset) || equal(offset))
         && STANDARD_RESIDUES.contains(&text.get(start + offset))
@@ -227,8 +227,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         // The start of every match. One more than `max_matches` shows that there are too many.
         let mut matches: Vec<Vec<i64>> = vec![vec![]; peptides.len()];
 
-        // First in, first out: the lookups of a peptide are then done in the same order whatever the other
-        // peptides are, so that they do not decide which of its matches come before the cutoff.
+        // First in, first out, so that the matches before the cutoff do not depend on the other peptides.
         let mut lookups: VecDeque<Lookup> = peptides
             .iter()
             .enumerate()
@@ -254,7 +253,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
 
             for ((lookup, string), bound) in batch.iter().zip(strings).zip(bounds) {
                 let (peptide, matches) = (peptides[lookup.peptide], &mut matches[lookup.peptide]);
-                // An earlier lookup of this batch can have reached the cutoff.
+                // An earlier lookup of this batch can have passed the cutoff.
                 if matches.len() > max_matches {
                     continue;
                 }

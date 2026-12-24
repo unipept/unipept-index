@@ -7,7 +7,7 @@
 //!
 //! Two layers, both here. `search_matching_suffixes_batched` is the kernel: single-threaded,
 //! rayon-free, one chunk of peptides in lockstep. `search_all_matching_suffixes_batched` is the
-//! entry point every caller uses: it splits a whole peptide list into [`MLP_BATCH`]-sized chunks
+//! entry point of the exact search: it splits a whole peptide list into [`MLP_BATCH`]-sized chunks
 //! and runs them across rayon. Both the production path (`peptide_search::search_all_peptides`) and the benchmark
 //! go through it, so the decomposition is chosen in one place and measured as it ships — the kernel
 //! is `pub(crate)` precisely so nothing outside can choose a different one.
