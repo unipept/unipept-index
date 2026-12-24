@@ -30,7 +30,8 @@
 //! possible residue is filled in and the whole peptide is searched, about 19 searches per offset.
 //! Extending `right` ends at `peptide[s..m]`, and extending `left` ends when no offset remains.
 //!
-//! The limit changes the time a search takes and never its answer.
+//! The limit changes the time a search takes and never its answer, apart from which matches are
+//! returned when there are more than the cutoff.
 //!
 //! # I and L
 //!
@@ -38,7 +39,7 @@
 //! are to be different residues, the comparison with the text decides, and swapping one for the
 //! other is a substitution like any other.
 
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range};
 
 use protein_metadata::ProteinsBackend;
 use protein_text::ProteinTextBackend;
@@ -137,18 +138,18 @@ impl Lookup {
     /// Adds the lookups that together replace this one, whose part occurs too often.
     ///
     /// Returns whether there are any. A complete part cannot be extended and has to be scanned.
-    fn extend_part(&self, peptide: &[u8], sample_rate: usize, equate_il: bool, lookups: &mut Vec<Lookup>) -> bool {
+    fn extend_part(&self, peptide: &[u8], sample_rate: usize, equate_il: bool, lookups: &mut VecDeque<Lookup>) -> bool {
         let (start, filled_in) = match self.part {
             Part::Left { start, end } => {
                 if end + 1 < peptide.len() {
-                    lookups.push(Lookup { part: Part::Left { start, end: end + 1 }, ..*self });
+                    lookups.push_back(Lookup { part: Part::Left { start, end: end + 1 }, ..*self });
                 }
                 (start, end..end + 1)
             }
             Part::Right { start } if start >= sample_rate => {
                 let extended = start - sample_rate;
                 if extended > 0 {
-                    lookups.push(Lookup { part: Part::Right { start: extended }, ..*self });
+                    lookups.push_back(Lookup { part: Part::Right { start: extended }, ..*self });
                 }
                 (start % sample_rate, extended..start)
             }
@@ -157,7 +158,7 @@ impl Lookup {
 
         for offset in filled_in {
             for residue in residues_to_fill_in(peptide[offset], equate_il) {
-                lookups.push(Lookup { part: Part::Substituted { start, offset, residue }, ..*self });
+                lookups.push_back(Lookup { part: Part::Substituted { start, offset, residue }, ..*self });
             }
         }
         true
@@ -265,7 +266,9 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         let sample_rate = self.sa.sample_rate() as usize;
         let mut results = vec![OneSubstitutionMatches::default(); peptides.len()];
 
-        let mut lookups: Vec<Lookup> = peptides
+        // First in, first out: the lookups of a peptide are then done in the same order whatever the other
+        // peptides are, so that they do not decide which of its matches come before the cutoff.
+        let mut lookups: VecDeque<Lookup> = peptides
             .iter()
             .enumerate()
             .flat_map(|(index, peptide)| {
@@ -283,7 +286,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
             buffer.clear();
             spans.clear();
             while batch.len() < MLP_BATCH
-                && let Some(lookup) = lookups.pop()
+                && let Some(lookup) = lookups.pop_front()
             {
                 // This peptide has all the matches it may return.
                 if results[lookup.peptide].cutoff_used {
@@ -529,6 +532,21 @@ mod tests {
         assert!(short.cutoff_used);
         assert_eq!(short.matches.len(), count - 1);
         assert!(short.matches.iter().all(|found| all.matches.contains(found)));
+    }
+
+    /// Which matches are returned at the cutoff depends on the peptide alone, as in the exact search.
+    #[test]
+    fn a_truncated_result_does_not_depend_on_the_other_peptides() {
+        let searcher = searcher_over_text(VARIED_TEXT, 2);
+        let peptides = peptides_near(VARIED_TEXT, 2..6);
+        let queries: Vec<&[u8]> = peptides.iter().map(Vec::as_slice).collect();
+
+        let together = searcher.search_one_substitution(&queries, 2, false, false, 0);
+        assert!(together.iter().filter(|found| found.cutoff_used).count() > 100);
+        for (query, found) in queries.iter().zip(&together) {
+            let alone = searcher.search_one_substitution(&[query], 2, false, false, 0).remove(0);
+            assert_eq!(found, &alone, "peptide={}", String::from_utf8_lossy(query));
+        }
     }
 
     /// More occurrences than one batch of the scan holds.
