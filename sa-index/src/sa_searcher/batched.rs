@@ -7,7 +7,7 @@
 //!
 //! Two layers, both here. `search_matching_suffixes_batched` is the kernel: single-threaded,
 //! rayon-free, one chunk of peptides in lockstep. `search_all_matching_suffixes_batched` is the
-//! entry point every caller uses: it splits a whole peptide list into [`MLP_BATCH`]-sized chunks
+//! entry point of the exact search: it splits a whole peptide list into [`MLP_BATCH`]-sized chunks
 //! and runs them across rayon. Both the production path (`peptide_search::search_all_peptides`) and the benchmark
 //! go through it, so the decomposition is chosen in one place and measured as it ships — the kernel
 //! is `pub(crate)` precisely so nothing outside can choose a different one.
@@ -124,10 +124,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
     ///
     /// Stage 1 goes through [`Searcher::opening_window`], the same helper `search_bounds_scalar`
     /// uses, so the two paths cannot disagree about which queries the k-mer table may answer for.
-    /// No `use_kmer_table` flag is threaded down for the separator-extended tryptic search to
-    /// bypass the table with: the helper reports that abstention itself, so both paths take the
-    /// same route to it.
-    fn search_bounds_batched(&self, strings: &[&[u8]]) -> Vec<BoundSearchResult> {
+    pub(super) fn search_bounds_batched(&self, strings: &[&[u8]]) -> Vec<BoundSearchResult> {
         let n = strings.len();
         let mut out: Vec<BoundSearchResult> = (0..n).map(|_| BoundSearchResult::NoMatches).collect();
 

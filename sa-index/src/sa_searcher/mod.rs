@@ -7,14 +7,16 @@
 //! finds. Everything a search needs beyond that lives in a sibling:
 //!
 //! * `scalar` / `batched` — one peptide at a time versus B interleaved for memory-level
-//!   parallelism. `batched` also owns `search_all_matching_suffixes_batched`, the entry point every
-//!   multi-peptide caller goes through.
+//!   parallelism. `batched` also owns `search_all_matching_suffixes_batched`, the entry point of the
+//!   exact search for every multi-peptide caller.
+//! * `one_substitution` — places that differ from a peptide in exactly one residue.
 //! * `retrieval` — turning matched suffix positions into proteins.
 //! * `tryptic` — the trypsin-cut filter the candidate scan applies.
 //! * `tuning` — the constants the hot paths are fixed at, and what measured them;
 //!   `results` — what a search returns.
 
 mod batched;
+mod one_substitution;
 mod results;
 mod retrieval;
 mod scalar;
@@ -28,7 +30,8 @@ use protein_text::{ProteinTextBackend, ProteinTextSlice};
 pub use results::{BoundSearchResult, SearchAllSuffixesResult};
 use tryptic::TrypticQuery;
 pub(crate) use tuning::{
-    MAX_RESULT_PREALLOC, MLP_BATCH, PREFETCH_THRESHOLD, RETRIEVAL_PREFETCH_DISTANCE, VALIDATE_BATCH
+    MAX_RESULT_PREALLOC, MLP_BATCH, ONE_SUBSTITUTION_SCAN_LIMIT, ONE_SUBSTITUTION_TASK, PREFETCH_THRESHOLD,
+    RETRIEVAL_PREFETCH_DISTANCE, VALIDATE_BATCH
 };
 
 use crate::{
@@ -44,6 +47,13 @@ use crate::{
 enum BoundSearch {
     Minimum,
     Maximum
+}
+
+/// Normalizes L to I so that both map to the same character during suffix array comparisons.
+/// The index is built with L replaced by I, so all order comparisons must do the same.
+#[inline]
+fn normalize_li(c: u8) -> u8 {
+    if c == b'L' { b'I' } else { c }
 }
 
 /// Everything needed to search a peptide against the index, plus the search itself.
@@ -235,13 +245,6 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         }
     }
 
-    /// Normalizes L to I so that both map to the same character during suffix array comparisons.
-    /// The index is built with L replaced by I, so all order comparisons must do the same.
-    #[inline]
-    fn normalize_li(c: u8) -> u8 {
-        if c == b'L' { b'I' } else { c }
-    }
-
     /// Compares `search_string` against the suffix starting at `suffix` in the protein text,
     /// skipping the first `skip` characters (known to match already).
     ///
@@ -266,7 +269,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         // Advance while characters match (treating L == I).
         while i_search < search_string.len()
             && i_text < text_len
-            && Self::normalize_li(search_string[i_search]) == Self::normalize_li(text.get(i_text))
+            && normalize_li(search_string[i_search]) == normalize_li(text.get(i_text))
         {
             i_text += 1;
             i_search += 1;
@@ -278,7 +281,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
             } else if i_text < text_len {
                 // The index has L replaced by I, so normalize both sides before ordering.
                 bound_satisfied =
-                    condition_check(Self::normalize_li(search_string[i_search]), Self::normalize_li(text.get(i_text)));
+                    condition_check(normalize_li(search_string[i_search]), normalize_li(text.get(i_text)));
             } else {
                 // The *suffix* ran out first, so it is a proper prefix of the query and therefore
                 // sorts below it. Both bounds have to agree on that: `Minimum` wants

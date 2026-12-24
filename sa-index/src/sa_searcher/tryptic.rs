@@ -21,10 +21,10 @@ use crate::{array::SuffixArrayBackend, suffix_to_protein_index::SuffixToProteinM
 /// The query-invariant half of the tryptic-cut predicate, resolved once per peptide instead of
 /// once per candidate match.
 ///
-/// A candidate that reaches the tryptic check has already been confirmed to equal the search
-/// string over `[match_start, match_end)` — either by the suffix array range itself or by the
-/// `check_prefix` / `check_suffix` conjuncts that run before it. So the two text positions the
-/// naive predicate reads *inside* the match are redundant: the peptide already knows them.
+/// In the exact search, a candidate that reaches the tryptic check has already been confirmed to
+/// equal the search string over `[match_start, match_end)` — either by the suffix array range itself
+/// or by the `check_prefix` / `check_suffix` conjuncts that run before it. So the two text positions
+/// the naive predicate reads *inside* the match are redundant: the peptide already knows them.
 ///
 /// * `text[match_start]` is `search_string[0]`
 /// * `text[match_end - 1]` is `search_string.last()`
@@ -78,8 +78,9 @@ pub(super) fn tryptic_extension_chars(search_string: &[u8]) -> &'static [u8] {
 }
 
 impl TrypticQuery {
-    /// Resolves the query-invariant half of the predicate, once per peptide. Called from
-    /// `iterate_sa_range` before the candidate loop, never inside it.
+    /// Resolves the query-invariant half of the predicate. `iterate_sa_range` calls it once per
+    /// peptide, before the candidate loop. The one-substitution search calls it for every match, with
+    /// the two end residues of the text: either can differ from the peptide.
     #[inline]
     pub(super) fn new(tryptic: bool, search_string: &[u8]) -> Self {
         if !tryptic {

@@ -180,10 +180,10 @@ pub(crate) fn example_protein_list() -> Vec<Protein> {
 ///
 /// Precomputed rather than derived, because several tests assert against specific suffix
 /// positions; changing the fixture text means recomputing this.
-pub(crate) const EXAMPLE_SA_FULL: [i64; 20] = [19, 10, 2, 13, 9, 8, 11, 5, 0, 3, 12, 15, 6, 1, 4, 17, 14, 16, 7, 18];
+pub(crate) const EXAMPLE_SA_FULL: [i64; 20] = [19, 10, 2, 13, 9, 8, 11, 5, 0, 12, 3, 15, 6, 1, 4, 17, 14, 16, 7, 18];
 
 /// The same text sampled at sparseness 3 — only positions divisible by 3 are indexed.
-pub(crate) const EXAMPLE_SA_SPARSE3: [i64; 7] = [9, 0, 3, 12, 15, 6, 18];
+pub(crate) const EXAMPLE_SA_SPARSE3: [i64; 7] = [9, 0, 12, 3, 15, 6, 18];
 
 /// Builds a searcher over [`EXAMPLE_TEXT`] with an explicit suffix array and mapping.
 ///

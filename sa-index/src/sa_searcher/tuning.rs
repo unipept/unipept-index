@@ -1,6 +1,7 @@
 //! The constants the search path is fixed at, and what measured them.
 //!
-//! None of these changes an answer, only how long it takes to produce one.
+//! None of these changes an answer, only how long it takes to produce one. The one exception is
+//! [`ONE_SUBSTITUTION_SCAN_LIMIT`]: it decides which matches a truncated answer holds.
 //!
 //! # Why they are constants and not knobs
 //!
@@ -25,8 +26,7 @@
 //! that a constant could not.
 //!
 //! Two knobs before all of them (`retrieval_batch`, `scalar_kmer_prefetch`) were removed the same
-//! way. The values below are exactly the defaults those sweeps ran against, so fixing them changed
-//! no measurement.
+//! way.
 //!
 //! # What this evidence does not license
 //!
@@ -111,3 +111,19 @@ pub(crate) const RETRIEVAL_PREFETCH_DISTANCE: usize = 32;
 /// 4096 entries (32 KB) keeps the common case to one allocation while letting rare high-hit
 /// peptides grow normally.
 pub(crate) const MAX_RESULT_PREALLOC: usize = 4096;
+
+/// The number of occurrences of a part of a peptide above which the one-substitution search makes
+/// the part longer instead of comparing the peptide with the text at every occurrence.
+///
+/// On the full UniProt index (memory-mapped, sample rate 2, 5-mer table, 16 threads), 512 is the
+/// fastest of 256 to 8192 or within noise of it, for short and for long peptides. 256 is at most 7%
+/// slower, 1024 at most 10%, and 8192 up to 2.7 times as slow.
+///
+/// It also decides which matches are returned when there are more than the cutoff.
+pub(crate) const ONE_SUBSTITUTION_SCAN_LIMIT: usize = 512;
+
+/// Peptides per rayon task in the one-substitution search. Each starts with two lookups per
+/// alignment, so a task fills several batches of [`MLP_BATCH`] lookups.
+///
+/// 16 and 32 are no faster on peptides of 13 residues and more, and slower on short ones.
+pub(crate) const ONE_SUBSTITUTION_TASK: usize = 8;
