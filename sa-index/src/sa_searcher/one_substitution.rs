@@ -125,16 +125,6 @@ impl Lookup {
         }
     }
 
-    /// The offsets at which the text is known to equal the peptide, up to I and L.
-    fn known(&self, len: usize) -> Range<usize> {
-        match self.part {
-            Part::Left { start, end } => start..end,
-            Part::Right { start } => start..len,
-            // The text has the substituted residue here, so nothing is taken as known.
-            Part::Substituted { .. } => 0..0
-        }
-    }
-
     /// Adds the lookups that together replace this one, whose part occurs too often.
     ///
     /// Returns whether there are any. A complete part cannot be extended and has to be scanned.
@@ -195,34 +185,35 @@ fn first_lookups(peptide: usize, len: usize, sample_rate: usize) -> impl Iterato
 }
 
 /// Compares `peptide` with the text at `start` and returns the offset and residue of the only
-/// difference, or `None` if there is no difference, more than one, or one that is no substitution.
+/// difference, or `None` if there is no difference, more than one, or one that is no substitution
+/// at an offset in `finds`.
 ///
-/// `known` are the offsets that are equal up to I and L. The comparison starts next to them, where
-/// an unrelated protein differs within a few residues.
+/// The lookup has shown that the other offsets from `anchor` on are equal, up to I and L.
 #[inline]
 fn only_difference<T: ProteinTextBackend>(
     text: &T,
     start: usize,
     peptide: &[u8],
-    known: Range<usize>,
+    anchor: usize,
+    finds: Range<usize>,
     equate_il: bool
 ) -> Option<(usize, u8)> {
-    let recheck = if equate_il { 0..0 } else { known.clone() };
-    let mut difference = None;
-
-    for offset in (known.end..peptide.len()).chain((0..known.start).rev()).chain(recheck) {
+    let equal = |offset: usize| {
         let (ours, theirs) = (peptide[offset], text.get(start + offset));
-        if ours == theirs || (equate_il && normalize_li(ours) == normalize_li(theirs)) {
-            continue;
-        }
-        if difference.is_some() {
-            return None;
-        }
-        difference = Some((offset, theirs));
+        ours == theirs || (equate_il && normalize_li(ours) == normalize_li(theirs))
+    };
+
+    // An unrelated protein has a second difference within a few residues.
+    let mut differences = finds.clone().filter(|&offset| !equal(offset));
+    let offset = differences.next()?;
+    let unchecked = if equate_il { anchor } else { peptide.len() };
+    if differences.next().is_some() || !(0..unchecked).all(|offset| finds.contains(&offset) || equal(offset)) {
+        return None;
     }
 
     // The separator between proteins is no residue either, so a match never spans two.
-    difference.filter(|(_, residue)| STANDARD_RESIDUES.contains(residue))
+    let residue = text.get(start + offset);
+    STANDARD_RESIDUES.contains(&residue).then_some((offset, residue))
 }
 
 impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBackend> Searcher<SA, P, STPM> {
@@ -350,7 +341,6 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         let text = self.proteins.text();
         let anchor = lookup.anchor();
         let finds = lookup.finds(peptide.len());
-        let known = lookup.known(peptide.len());
 
         let mut positions = self.sa.iter_range(range.start, range.end);
         let mut batch = [0usize; VALIDATE_BATCH];
@@ -359,12 +349,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
             let mut filled = 0;
             for (slot, position) in batch.iter_mut().zip(&mut positions) {
                 *slot = position as usize;
-                // The first residue after the known part, or the first one before it.
-                text.prefetch_at(if known.end < peptide.len() {
-                    *slot - anchor.min(*slot) + known.end
-                } else {
-                    slot.saturating_sub(1)
-                });
+                text.prefetch_at((*slot + finds.start).saturating_sub(anchor));
                 filled += 1;
             }
             if filled == 0 {
@@ -378,12 +363,13 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
                 }
                 let (start, end) = (position - anchor, position - anchor + peptide.len());
 
-                let Some((offset, residue)) = only_difference(text, start, peptide, known.clone(), equate_il) else {
+                let Some((offset, residue)) = only_difference(text, start, peptide, anchor, finds.clone(), equate_il)
+                else {
                     continue;
                 };
                 // The residues at both ends come from the text: either can be the substituted one.
                 let query = TrypticQuery::new(tryptic, &[text.get(start), text.get(end - 1)]);
-                if !finds.contains(&offset) || !self.check_tryptic_boundaries(text, start, end, query) {
+                if !self.check_tryptic_boundaries(text, start, end, query) {
                     continue;
                 }
 
