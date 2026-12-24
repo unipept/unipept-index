@@ -78,8 +78,9 @@ pub(super) fn tryptic_extension_chars(search_string: &[u8]) -> &'static [u8] {
 }
 
 impl TrypticQuery {
-    /// Resolves the query-invariant half of the predicate, once per peptide. Called from
-    /// `iterate_sa_range` before the candidate loop, never inside it.
+    /// Resolves the query-invariant half of the predicate, once per peptide. `iterate_sa_range` calls
+    /// it before the candidate loop, never inside it. The one-substitution search calls it for every
+    /// match, with the two end residues of the text: either can differ from the peptide.
     #[inline]
     pub(super) fn new(tryptic: bool, search_string: &[u8]) -> Self {
         if !tryptic {

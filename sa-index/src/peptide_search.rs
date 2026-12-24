@@ -67,7 +67,8 @@ use crate::{
 pub struct SearchResult<'a> {
     /// The peptide as the caller wrote it, before normalisation.
     pub sequence: &'a str,
-    /// Every protein containing the peptide.
+    /// Every protein containing the peptide, or from [`search_all_peptides_one_substitution`] every
+    /// protein containing it with one residue substituted.
     pub proteins: Vec<ProteinInfo<'a>>,
     /// Whether the match cutoff was hit, meaning `proteins` is a truncated sample rather than the
     /// complete set.
@@ -299,12 +300,13 @@ pub fn search_all_peptides<'a, SA: SuffixArrayBackend, P: ProteinsBackend, STPM:
 /// # What the caller decides
 ///
 /// * **Which peptides to search.** Peptides are searched as given, also if they have exact matches.
-///   Those are not among the results, so to get them only for unmatched peptides, run
+///   Exact matches are not among the results. To search only the peptides that have none, run
 ///   [`search_all_peptides`] first.
 /// * **The shortest peptide.** A short peptide is one substitution away from many unrelated
 ///   proteins, so its matches mean little. It is also the expensive kind, because there are very many
 ///   places to compare it with. The cutoff ends that early, but not when few of those places match:
-///   with `tryptic`, or for a peptide with a rare residue such as `O`. No minimum is applied here.
+///   with `tryptic`, or for a peptide with two rare residues, such as `OOA`. No minimum is applied
+///   here, except that a peptide shorter than the sparseness factor is dropped.
 ///
 /// # Arguments
 /// * `searcher` - The Searcher which contains the protein database
@@ -337,7 +339,7 @@ type SuffixSearch<SA, P, STPM> =
 /// [`search_all_peptides_json`]: search, retrieve, and hand each peptide's [`SearchResult`] to `f` on
 /// the rayon worker that built it.
 ///
-/// Existing so the two entry points cannot drift — whatever the server does to a result, the
+/// Existing so the entry points cannot drift — whatever the server does to a result, the
 /// benchmark harness can do to the same one.
 fn search_all_peptides_with<'a, SA, P, STPM, T, F>(
     searcher: &'a Searcher<SA, P, STPM>,
@@ -412,8 +414,8 @@ where
 
     let byte_peptides: Vec<&[u8]> = prepared.iter().map(|(_, peptide)| peptide.as_bytes()).collect();
 
-    // One batched (MLP) search over the whole list — the same code path the benchmark measures
-    // and the only place the batch size is chosen.
+    // One batched (MLP) search over the whole list, which chooses its own batch size. The exact
+    // search is the same code path the benchmark measures.
     let suffix_results = search(searcher, &byte_peptides, cutoff, equate_il, tryptic);
 
     // Hand each peptide's suffixes to `f`, dropping the ones that matched nothing (preserves the
@@ -645,8 +647,8 @@ mod tests {
         ["A", "ai", "CLA", "kcrly", "VAA", "ZZZ", "", "  ", "AC"].iter().map(|s| s.to_string()).collect()
     }
 
-    /// In turn: a match, an exact match only, nothing, too short, not a peptide, empty, and a match in
-    /// lower case with a line ending.
+    /// In turn: a match, an exact match only, nothing, not a peptide, empty, and a match in lower case
+    /// with a line ending.
     #[test]
     fn test_one_substitution_leaves_out_what_does_not_match() {
         let searcher = test_searcher(true);

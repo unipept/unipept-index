@@ -7,8 +7,8 @@
 //! finds. Everything a search needs beyond that lives in a sibling:
 //!
 //! * `scalar` / `batched` — one peptide at a time versus B interleaved for memory-level
-//!   parallelism. `batched` also owns `search_all_matching_suffixes_batched`, the entry point every
-//!   multi-peptide caller goes through.
+//!   parallelism. `batched` also owns `search_all_matching_suffixes_batched`, the entry point of the
+//!   exact search for every multi-peptide caller.
 //! * `one_substitution` — places that differ from a peptide in exactly one residue.
 //! * `retrieval` — turning matched suffix positions into proteins.
 //! * `tryptic` — the trypsin-cut filter the candidate scan applies.

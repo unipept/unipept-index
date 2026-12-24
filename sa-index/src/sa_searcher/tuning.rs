@@ -1,6 +1,7 @@
 //! The constants the search path is fixed at, and what measured them.
 //!
-//! None of these changes an answer, only how long it takes to produce one.
+//! None of these changes an answer, only how long it takes to produce one. The one exception is
+//! [`ONE_SUBSTITUTION_SCAN_LIMIT`]: it decides which matches a truncated answer holds.
 //!
 //! # Why they are constants and not knobs
 //!

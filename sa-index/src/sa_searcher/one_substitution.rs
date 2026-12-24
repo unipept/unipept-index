@@ -10,7 +10,8 @@
 //! where the cut can be. A match can start at any text position, so the peptide is searched once
 //! per *alignment* `s` in `0..k`: the matches in which peptide offset `s` falls on a sampled
 //! position. Offsets `s + k`, `s + 2k`, … are then sampled as well, and the cut `c` is one of them,
-//! so that both parts start on a sampled position:
+//! so that both parts start on a sampled position. If `peptide[s..m]` has at most `k` residues, there
+//! is no such offset: the cut is then `s` itself, and `left` is empty.
 //!
 //! ```text
 //! offset    0 s              c                m
@@ -27,7 +28,7 @@
 //! A short or common part can occur far too often to look at every place. Above a limit,
 //! [`ONE_SUBSTITUTION_SCAN_LIMIT`], the part is made longer: `left` by one residue, `right` by `k`.
 //! The longer part no longer finds the substitutions at the residues it took in. For those, each
-//! possible residue is filled in and the whole peptide is searched, about 19 searches per offset.
+//! possible residue is filled in and `peptide[s..m]` is searched, about 19 searches per offset.
 //! Extending `right` ends at `peptide[s..m]`, and extending `left` ends when no offset remains.
 //!
 //! The limit changes the time a search takes and never its answer, apart from which matches are
@@ -90,7 +91,7 @@ impl Lookup {
         }
     }
 
-    /// The offsets at which this lookup finds substitutions. Those of all lookups of one alignment
+    /// The offsets at which this lookup finds substitutions. Those of the two parts of one alignment
     /// are disjoint, and together they are the whole peptide.
     fn finds(&self, len: usize) -> Range<usize> {
         match self.part {
@@ -238,7 +239,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
             .collect();
 
         loop {
-            // A peptide that has all the matches it may return needs no more lookups.
+            // A peptide that has more matches than it may return needs no more lookups.
             let batch: Vec<Lookup> = iter::from_fn(|| lookups.pop_front())
                 .filter(|lookup| matches[lookup.peptide].len() <= max_matches)
                 .take(MLP_BATCH)
@@ -469,11 +470,11 @@ mod tests {
 
     #[test]
     fn the_cutoff_marks_a_truncated_result_only() {
-        // `AAA` differs in one residue from the windows at 4, 5 and 6.
+        // `AAA` differs in one residue from the windows at 3 to 7.
         let searcher = searcher_over_text("CCCCAACAACCCC$", 1);
         let search = |cutoff| searcher.search_all_one_substitution(&[b"AAA"], cutoff, false, false).remove(0);
         let all = search(usize::MAX);
-        assert!(count(&all) >= 2 && matches!(all, SearchAllSuffixesResult::SearchResult(_)));
+        assert_eq!(all, SearchAllSuffixesResult::SearchResult(vec![3, 4, 5, 6, 7]));
         assert_eq!(search(count(&all)), all);
 
         for cutoff in 0..count(&all) {
