@@ -124,9 +124,6 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
     ///
     /// Stage 1 goes through [`Searcher::opening_window`], the same helper `search_bounds_scalar`
     /// uses, so the two paths cannot disagree about which queries the k-mer table may answer for.
-    /// No `use_kmer_table` flag is threaded down for the separator-extended tryptic search to
-    /// bypass the table with: the helper reports that abstention itself, so both paths take the
-    /// same route to it.
     pub(super) fn search_bounds_batched(&self, strings: &[&[u8]]) -> Vec<BoundSearchResult> {
         let n = strings.len();
         let mut out: Vec<BoundSearchResult> = (0..n).map(|_| BoundSearchResult::NoMatches).collect();

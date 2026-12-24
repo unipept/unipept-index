@@ -410,8 +410,7 @@ where
     // search is the same code path the benchmark measures.
     let suffix_results = find(searcher, &byte_peptides, cutoff, equate_il, tryptic);
 
-    // Hand each peptide's suffixes to `f`, dropping the ones that matched nothing (preserves the
-    // previous filter_map semantics and result ordering).
+    // Hand each peptide's suffixes to `f`, dropping the ones that matched nothing.
     //
     // Whatever `f` retrieves, it retrieves per peptide by design: a cross-query batched variant was
     // built and measured, and moved throughput by a median well inside the noise floor. See the
