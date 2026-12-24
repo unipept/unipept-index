@@ -39,7 +39,7 @@
 //! are to be different residues, the comparison with the text decides, and swapping one for the
 //! other is a substitution like any other.
 
-use std::{collections::VecDeque, ops::Range};
+use std::{borrow::Cow, collections::VecDeque, iter, ops::Range};
 
 use protein_metadata::ProteinsBackend;
 use protein_text::ProteinTextBackend;
@@ -75,15 +75,15 @@ pub struct OneSubstitutionMatches {
     pub cutoff_used: bool
 }
 
-/// What a [`Lookup`] searches for.
+/// The part of a peptide that a [`Lookup`] searches for.
 #[derive(Clone, Copy)]
 enum Part {
-    /// `peptide[start..end]`, finding the substitutions from `end` on.
-    Left { start: usize, end: usize },
-    /// `peptide[start..]`, finding the substitutions before `start`.
-    Right { start: usize },
-    /// `peptide[start..]` with `residue` filled in at `offset`, finding the substitutions there.
-    Substituted { start: usize, offset: usize, residue: u8 }
+    /// `peptide[anchor..end]`, finding the substitutions from `end` on.
+    Left { end: usize },
+    /// `peptide[anchor..]`, finding the substitutions before `anchor`.
+    Right,
+    /// `peptide[anchor..]` with `residue` filled in at `offset`, finding the substitutions there.
+    Substituted { offset: usize, residue: u8 }
 }
 
 /// One search in the suffix array on behalf of a peptide.
@@ -91,27 +91,22 @@ enum Part {
 struct Lookup {
     /// Index of the peptide within the task.
     peptide: usize,
+    /// The offset in the peptide that lies on the sampled text position.
+    anchor: usize,
     part: Part
 }
 
 impl Lookup {
-    /// Appends the string to search for to `buffer`.
-    fn write_to(&self, peptide: &[u8], buffer: &mut Vec<u8>) {
+    /// The string to search for.
+    fn string<'p>(&self, peptide: &'p [u8]) -> Cow<'p, [u8]> {
         match self.part {
-            Part::Left { start, end } => buffer.extend_from_slice(&peptide[start..end]),
-            Part::Right { start } => buffer.extend_from_slice(&peptide[start..]),
-            Part::Substituted { start, offset, residue } => {
-                let written = buffer.len();
-                buffer.extend_from_slice(&peptide[start..]);
-                buffer[written + offset - start] = residue;
+            Part::Left { end } => peptide[self.anchor..end].into(),
+            Part::Right => peptide[self.anchor..].into(),
+            Part::Substituted { offset, residue } => {
+                let mut string = peptide[self.anchor..].to_vec();
+                string[offset - self.anchor] = residue;
+                string.into()
             }
-        }
-    }
-
-    /// The offset in the peptide that lies on the sampled text position.
-    fn anchor(&self) -> usize {
-        match self.part {
-            Part::Left { start, .. } | Part::Right { start } | Part::Substituted { start, .. } => start
         }
     }
 
@@ -119,8 +114,8 @@ impl Lookup {
     /// are disjoint, and together they are the whole peptide.
     fn finds(&self, len: usize) -> Range<usize> {
         match self.part {
-            Part::Left { end, .. } => end..len,
-            Part::Right { start } => 0..start,
+            Part::Left { end } => end..len,
+            Part::Right => 0..self.anchor,
             Part::Substituted { offset, .. } => offset..offset + 1
         }
     }
@@ -129,26 +124,27 @@ impl Lookup {
     ///
     /// Returns whether there are any. A complete part cannot be extended and has to be scanned.
     fn extend_part(&self, peptide: &[u8], sample_rate: usize, equate_il: bool, lookups: &mut VecDeque<Lookup>) -> bool {
-        let (start, filled_in) = match self.part {
-            Part::Left { start, end } => {
+        let filled_in = match self.part {
+            Part::Left { end } => {
                 if end + 1 < peptide.len() {
-                    lookups.push_back(Lookup { part: Part::Left { start, end: end + 1 }, ..*self });
+                    lookups.push_back(Lookup { part: Part::Left { end: end + 1 }, ..*self });
                 }
-                (start, end..end + 1)
+                end..end + 1
             }
-            Part::Right { start } if start >= sample_rate => {
-                let extended = start - sample_rate;
-                if extended > 0 {
-                    lookups.push_back(Lookup { part: Part::Right { start: extended }, ..*self });
+            Part::Right if self.anchor >= sample_rate => {
+                let anchor = self.anchor - sample_rate;
+                if anchor > 0 {
+                    lookups.push_back(Lookup { anchor, ..*self });
                 }
-                (start % sample_rate, extended..start)
+                anchor..self.anchor
             }
-            Part::Right { .. } | Part::Substituted { .. } => return false
+            Part::Right | Part::Substituted { .. } => return false
         };
 
+        let anchor = self.anchor % sample_rate;
         for offset in filled_in {
             for residue in residues_to_fill_in(peptide[offset], equate_il) {
-                lookups.push_back(Lookup { part: Part::Substituted { start, offset, residue }, ..*self });
+                lookups.push_back(Lookup { anchor, part: Part::Substituted { offset, residue }, ..*self });
             }
         }
         true
@@ -170,17 +166,13 @@ fn residues_to_fill_in(original: u8, equate_il: bool) -> impl Iterator<Item = u8
 /// The first lookups for a peptide of `len` residues: a left and a right part per alignment.
 fn first_lookups(peptide: usize, len: usize, sample_rate: usize) -> impl Iterator<Item = Lookup> {
     (0..sample_rate.min(len)).flat_map(move |alignment| {
-        // The sampled offset nearest to the middle of what follows the alignment.
-        let steps = (len - alignment + sample_rate) / (2 * sample_rate);
-        let mut cut = alignment + steps * sample_rate;
-        if cut >= len {
-            cut -= sample_rate;
-        }
-
-        let left = Lookup { peptide, part: Part::Left { start: alignment, end: cut } };
-        let right = Lookup { peptide, part: Part::Right { start: cut } };
+        // The sampled offset nearest to the middle of what follows the alignment. If two are as near it is
+        // the first, so that the cut is always before the end.
+        let cut = alignment + (len - alignment + sample_rate - 1) / (2 * sample_rate) * sample_rate;
+        let left = Lookup { peptide, anchor: alignment, part: Part::Left { end: cut } };
+        let right = Lookup { peptide, anchor: cut, part: Part::Right };
         // A right part from offset 0 is the whole peptide and leaves nothing to find.
-        [Some(left), (cut > 0).then_some(right)].into_iter().flatten()
+        iter::once(left).chain((cut > 0).then_some(right))
     })
 }
 
@@ -268,49 +260,34 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
             })
             .collect();
 
-        let mut batch: Vec<Lookup> = Vec::with_capacity(MLP_BATCH);
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut spans: Vec<Range<usize>> = Vec::with_capacity(MLP_BATCH);
-
         loop {
-            batch.clear();
-            buffer.clear();
-            spans.clear();
-            while batch.len() < MLP_BATCH
-                && let Some(lookup) = lookups.pop_front()
-            {
-                // This peptide has all the matches it may return.
-                if results[lookup.peptide].cutoff_used {
-                    continue;
-                }
-                let from = buffer.len();
-                lookup.write_to(peptides[lookup.peptide], &mut buffer);
-                spans.push(from..buffer.len());
-                batch.push(lookup);
-            }
+            // A peptide that has all the matches it may return needs no more lookups.
+            let batch: Vec<Lookup> = iter::from_fn(|| lookups.pop_front())
+                .filter(|lookup| !results[lookup.peptide].cutoff_used)
+                .take(MLP_BATCH)
+                .collect();
             if batch.is_empty() {
                 break;
             }
 
-            let strings: Vec<&[u8]> = spans.iter().map(|span| &buffer[span.clone()]).collect();
+            let strings: Vec<Cow<[u8]>> = batch.iter().map(|lookup| lookup.string(peptides[lookup.peptide])).collect();
+            let strings: Vec<&[u8]> = strings.iter().map(|string| &**string).collect();
             let bounds = self.search_bounds_batched(&strings);
 
-            for ((lookup, string), bound) in batch.iter().zip(&strings).zip(&bounds) {
+            for ((lookup, string), bound) in batch.iter().zip(strings).zip(bounds) {
+                let (peptide, result) = (peptides[lookup.peptide], &mut results[lookup.peptide]);
                 // An earlier lookup of this batch can have reached the cutoff.
-                if results[lookup.peptide].cutoff_used {
+                if result.cutoff_used {
                     continue;
                 }
 
                 let range = match bound {
-                    BoundSearchResult::SearchResult((from, to)) => *from..*to,
+                    BoundSearchResult::SearchResult((from, to)) => from..to,
                     // An empty part occurs everywhere, but the search calls that no match.
                     BoundSearchResult::NoMatches if string.is_empty() => 0..self.sa.len(),
                     BoundSearchResult::NoMatches => continue
                 };
-
-                let peptide = peptides[lookup.peptide];
                 if range.len() <= scan_limit || !lookup.extend_part(peptide, sample_rate, equate_il, &mut lookups) {
-                    let result = &mut results[lookup.peptide];
                     self.scan_occurrences(lookup, range, peptide, max_matches, equate_il, tryptic, result);
                 }
             }
@@ -339,7 +316,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
         result: &mut OneSubstitutionMatches
     ) {
         let text = self.proteins.text();
-        let anchor = lookup.anchor();
+        let anchor = lookup.anchor;
         let finds = lookup.finds(peptide.len());
 
         let mut positions = self.sa.iter_range(range.start, range.end);
@@ -493,7 +470,7 @@ mod tests {
                 for alignment in 0..sample_rate {
                     let mut offsets: Vec<usize> = lookups
                         .iter()
-                        .filter(|lookup| lookup.anchor() % sample_rate == alignment)
+                        .filter(|lookup| lookup.anchor % sample_rate == alignment)
                         .flat_map(|lookup| lookup.finds(len))
                         .collect();
                     offsets.sort_unstable();
