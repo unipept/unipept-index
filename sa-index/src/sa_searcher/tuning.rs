@@ -115,13 +115,13 @@ pub(crate) const MAX_RESULT_PREALLOC: usize = 4096;
 /// The number of occurrences of a part of a peptide above which the one-substitution search makes
 /// the part longer instead of comparing the peptide with the text at every occurrence.
 ///
-/// Swept from 256 to 32768 on the full UniProt index (sample rate 2, 5-mer table, 16 threads), over
-/// unmatched peptides, a mix of all lengths, and peptides of at most 9 residues. 1024 was the
-/// fastest or within noise of it on all three; 256 was at most 7% slower and 32768 between 1.3 and
-/// 4 times as slow.
+/// Swept from 256 to 8192 on the full UniProt index (memory-mapped, sample rate 2, 5-mer table, 16
+/// threads), over unmatched peptides, peptides with one residue changed, a mix of all lengths, and
+/// peptides of at most 9 residues. 512 was the fastest or within noise of it on all four; 256 was at
+/// most 7% slower, 1024 at most 10%, and 8192 up to 2.7 times as slow.
 ///
 /// It also decides which matches are returned when there are more than the cutoff.
-pub(crate) const ONE_SUBSTITUTION_SCAN_LIMIT: usize = 1024;
+pub(crate) const ONE_SUBSTITUTION_SCAN_LIMIT: usize = 512;
 
 /// Peptides per rayon task in the one-substitution search. Each starts with two lookups per
 /// alignment, so a task fills several batches of [`MLP_BATCH`] lookups.
