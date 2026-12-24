@@ -280,8 +280,8 @@ pub fn search_all_peptides<'a, SA: SuffixArrayBackend, P: ProteinsBackend, STPM:
     equate_il: bool,
     tryptic: bool
 ) -> Vec<SearchResult<'a>> {
-    let search = Searcher::search_all_matching_suffixes_batched;
-    search_all_peptides_with(searcher, search, peptides, cutoff, equate_il, tryptic, |result| result)
+    let find = Searcher::search_all_matching_suffixes_batched;
+    search_all_peptides_with(searcher, find, peptides, cutoff, equate_il, tryptic, |result| result)
 }
 
 /// Searches the list of `peptides` for proteins that contain them with exactly one residue
@@ -326,8 +326,8 @@ pub fn search_all_peptides_one_substitution<
     equate_il: bool,
     tryptic: bool
 ) -> Vec<SearchResult<'a>> {
-    let search = Searcher::search_all_one_substitution;
-    search_all_peptides_with(searcher, search, peptides, cutoff, equate_il, tryptic, |result| result)
+    let find = Searcher::search_all_one_substitution;
+    search_all_peptides_with(searcher, find, peptides, cutoff, equate_il, tryptic, |result| result)
 }
 
 /// A search for a list of peptides, one result per peptide: `(searcher, peptides, max_matches,
@@ -343,7 +343,7 @@ type SuffixSearch<SA, P, STPM> =
 /// benchmark harness can do to the same one.
 fn search_all_peptides_with<'a, SA, P, STPM, T, F>(
     searcher: &'a Searcher<SA, P, STPM>,
-    search: SuffixSearch<SA, P, STPM>,
+    find: SuffixSearch<SA, P, STPM>,
     peptides: &'a [String],
     cutoff: usize,
     equate_il: bool,
@@ -357,23 +357,15 @@ where
     T: Send,
     F: Fn(SearchResult<'a>) -> T + Sync + Send
 {
-    search_all_suffixes_with(
-        searcher,
-        search,
-        peptides,
-        cutoff,
-        equate_il,
-        tryptic,
-        |sequence, suffixes, cutoff_used| {
-            let proteins = searcher.retrieve_proteins(suffixes);
+    search_all_suffixes_with(searcher, find, peptides, cutoff, equate_il, tryptic, |sequence, suffixes, cutoff_used| {
+        let proteins = searcher.retrieve_proteins(suffixes);
 
-            f(SearchResult {
-                sequence,
-                proteins: proteins.into_iter().map(|protein| protein.into()).collect(),
-                cutoff_used
-            })
-        }
-    )
+        f(SearchResult {
+            sequence,
+            proteins: proteins.into_iter().map(|protein| protein.into()).collect(),
+            cutoff_used
+        })
+    })
 }
 
 /// The batched search itself, with retrieval left to the caller: normalise the list, run one
@@ -386,7 +378,7 @@ where
 /// or decides which peptides are searchable.
 fn search_all_suffixes_with<'a, SA, P, STPM, T, F>(
     searcher: &Searcher<SA, P, STPM>,
-    search: SuffixSearch<SA, P, STPM>,
+    find: SuffixSearch<SA, P, STPM>,
     peptides: &'a [String],
     cutoff: usize,
     equate_il: bool,
@@ -416,7 +408,7 @@ where
 
     // One batched (MLP) search over the whole list, which chooses its own batch size. The exact
     // search is the same code path the benchmark measures.
-    let suffix_results = search(searcher, &byte_peptides, cutoff, equate_il, tryptic);
+    let suffix_results = find(searcher, &byte_peptides, cutoff, equate_il, tryptic);
 
     // Hand each peptide's suffixes to `f`, dropping the ones that matched nothing (preserves the
     // previous filter_map semantics and result ordering).
@@ -479,20 +471,10 @@ pub fn search_all_peptides_taxa<'a, SA: SuffixArrayBackend, P: ProteinsBackend, 
     equate_il: bool,
     tryptic: bool
 ) -> Vec<TaxaSearchResult<'a>> {
-    let search = Searcher::search_all_matching_suffixes_batched;
-    search_all_suffixes_with(
-        searcher,
-        search,
-        peptides,
-        cutoff,
-        equate_il,
-        tryptic,
-        |sequence, suffixes, cutoff_used| TaxaSearchResult {
-            sequence,
-            taxa: sorted_taxa(searcher, suffixes),
-            cutoff_used
-        }
-    )
+    let find = Searcher::search_all_matching_suffixes_batched;
+    search_all_suffixes_with(searcher, find, peptides, cutoff, equate_il, tryptic, |sequence, suffixes, cutoff_used| {
+        TaxaSearchResult { sequence, taxa: sorted_taxa(searcher, suffixes), cutoff_used }
+    })
 }
 
 /// Retrieves the taxa for `suffixes` and reduces them to the ascending distinct set.
@@ -527,9 +509,9 @@ pub fn search_all_peptides_json<SA: SuffixArrayBackend, P: ProteinsBackend, STPM
     equate_il: bool,
     tryptic: bool
 ) -> Vec<Vec<u8>> {
-    let search = Searcher::search_all_matching_suffixes_batched;
+    let find = Searcher::search_all_matching_suffixes_batched;
     let mut chunks =
-        search_all_peptides_with(searcher, search, peptides, cutoff, equate_il, tryptic, |result| json_chunk(&result));
+        search_all_peptides_with(searcher, find, peptides, cutoff, equate_il, tryptic, |result| json_chunk(&result));
     frame_chunks(&mut chunks);
     chunks
 }

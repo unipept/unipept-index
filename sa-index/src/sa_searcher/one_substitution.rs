@@ -199,7 +199,7 @@ impl<SA: SuffixArrayBackend, P: ProteinsBackend, STPM: SuffixToProteinMappingBac
     ///   substitution.
     /// * `tryptic` - Whether to return only matches that trypsin would cut out of the protein. This
     ///   looks at the protein, so a substitution can create or remove a cut site.
-    pub fn search_all_one_substitution(
+    pub(crate) fn search_all_one_substitution(
         &self,
         peptides: &[&[u8]],
         max_matches: usize,
